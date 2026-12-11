@@ -13,7 +13,14 @@ from .anode_jig_loader import AnodeJigLoader, JigCurrentSample, LoaderPolicy, pa
 from .bath_ampere_norm import BathAmpereNormalizer, BathNormRule, normalize_tank_samples
 from .burn_edge_arbiter import BurnArbiterPolicy, BurnEdgeArbiter
 from .plating_grad_sched import GradSchedConfig, PlatingGradScheduler
-from .rectifier_ckpt_db import BathRuleVersion, RectifierCheckpointStore
+from .rectifier_ckpt_db import BathRuleVersion, RectifierCheckpointStore, ShadowTrialRecord
+from .shadow_canary import (
+    ShadowBatchOutcome,
+    ShadowCanaryEngine,
+    ShadowPacingPolicy,
+    ShadowPacingVerdict,
+    ShadowTrialSnapshot,
+)
 from .tank_cell_reducer import (
     TankCellReducer,
     empty_accumulator,
@@ -63,6 +70,7 @@ class PlatingAlignmentWorkflow:
             GradSchedConfig(rule.rule_version, rule.target_cd_ma, rule.max_cd_delta, rule.max_grad_norm, rule.learning_rate)
         )
         self._arbiter = BurnEdgeArbiter(BurnArbiterPolicy(rule.rule_version, rule.burn_threshold))
+        self._shadow_engine = ShadowCanaryEngine(self._store)
 
     def _propagate_rule(self, rule: BathRuleVersion) -> int:
         self._active_rule = rule
@@ -83,21 +91,69 @@ class PlatingAlignmentWorkflow:
         return self._active_rule
 
     def close(self) -> None:
+        self._shadow_engine.close()
         self._store.close()
 
     def register_rule(
         self, *, rule_version: int, target_cd_ma: float, max_cd_delta: float = 50.0,
         burn_threshold: float = 3.2, max_grad_norm: float = 2.0, learning_rate: float = 0.25,
-        activate: bool = True, note: str = "",
+        activate: bool = True, note: str = "", shadow: bool = False,
     ) -> BathRuleVersion:
-        created = self._store.register_rule_version(
+        """Publish a recipe version.
+
+        Identical re-publication of the same rule_version is a stable idempotent
+        no-op; re-publishing the same version with different parameters raises
+        RuleVersionConflictError instead of corrupting the recipe row.
+        """
+        outcome = self._store.register_rule_version_idempotent(
             rule_version=rule_version, target_cd_ma=target_cd_ma, max_cd_delta=max_cd_delta,
             burn_threshold=burn_threshold, max_grad_norm=max_grad_norm, learning_rate=learning_rate,
-            activate=activate, note=note,
+            activate=activate, note=note, shadow=shadow,
         )
-        if activate:
-            self._propagate_rule(created)
-        return created
+        if activate and not shadow:
+            self._propagate_rule(outcome.rule)
+        return outcome.rule
+
+    def start_shadow_trial(
+        self, *, trial_id: str, candidate_version: int,
+        pacing: ShadowPacingPolicy | None = None, baseline_version: int | None = None,
+    ) -> ShadowTrialSnapshot:
+        """Open a pre-production shadow trial for a SHADOW recipe version."""
+        return self._shadow_engine.start_trial(
+            trial_id=trial_id, candidate_version=candidate_version, policy=pacing,
+            baseline_version=baseline_version,
+        )
+
+    def replay_shadow_batch(
+        self, *, trial_id: str, samples: Sequence[JigCurrentSample], watermark_ms: int,
+        commit_key: str | None = None,
+    ) -> ShadowBatchOutcome:
+        """Replay one batch into the shadow pipeline; the ACTIVE pipeline is untouched."""
+        return self._shadow_engine.replay_batch(
+            trial_id=trial_id, samples=samples, watermark_ms=watermark_ms, commit_key=commit_key,
+        )
+
+    def get_shadow_verdict(self, trial_id: str, pacing: ShadowPacingPolicy | None = None) -> ShadowPacingVerdict:
+        """Return the pacing arbiter verdict and retained quality evidence."""
+        return self._shadow_engine.get_pacing_verdict(trial_id, pacing)
+
+    def get_shadow_snapshot(self, trial_id: str) -> ShadowTrialSnapshot:
+        return self._shadow_engine.get_trial_snapshot(trial_id)
+
+    def list_shadow_trials(self) -> tuple[ShadowTrialRecord, ...]:
+        return self._store.list_shadow_trials()
+
+    def shadow_evidence_digest(self, trial_id: str) -> str:
+        return self._shadow_engine.evidence_digest(self.get_shadow_snapshot(trial_id))
+
+    def promote_shadow_trial(self, trial_id: str, *, force: bool = False) -> dict[str, Any]:
+        """Promote a shadow candidate and reset the production pipeline to its own rhythm."""
+        result = self._shadow_engine.promote(trial_id, force=force)
+        self._propagate_rule(self._store.get_active_rule())
+        return result
+
+    def abort_shadow_trial(self, trial_id: str, *, reason: str = "manual_abort") -> ShadowTrialSnapshot:
+        return self._shadow_engine.abort(trial_id, reason=reason)
 
     def rollback_rule(self, target_version: int) -> dict[str, Any]:
         outcome = self._store.rollback_rule_version(target_version)

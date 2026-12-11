@@ -17,12 +17,21 @@ from chrome_rect_align.plating_grad_sched import (
     GradSchedConfig, PlatingGradScheduler, accumulate_micro_batch, commit_gradient_step,
     empty_grad_accumulator, merge_grad_accumulators,
 )
-from chrome_rect_align.rectifier_ckpt_db import OptimisticLockError, RectifierCheckpointStore
+from chrome_rect_align.rectifier_ckpt_db import (
+    OptimisticLockError, RectifierCheckpointStore, RuleVersionConflictError,
+    ShadowTrialConflictError,
+)
+from chrome_rect_align.shadow_canary import (
+    ShadowCanaryEngine,
+    ShadowPacingPolicy,
+    VERDICT_HOLD,
+    VERDICT_PROMOTE,
+)
 from chrome_rect_align.tank_cell_reducer import (
     empty_accumulator, merge_accumulators, reduce_shard, summarize_accumulator, to_baseline_stats,
 )
 
-from .schemas import BenchReport, FaultCheckResult, FaultReplayReport, ModeSnapshot, ParityCheckReport
+from .schemas import BenchReport, FaultCheckResult, FaultReplayReport, ModeSnapshot, ParityCheckReport, ShadowBenchReport
 
 
 def generate_synthetic_jigs(
@@ -173,8 +182,124 @@ def run_fault_replay(seed: int = 9913) -> FaultReplayReport:
         store.register_rule_version(rule_version=2, target_cd_ma=100_000_010.0, max_cd_delta=40.0, burn_threshold=2.8, max_grad_norm=1.5, learning_rate=0.2)
         sched.accumulate("TANK-CR01", hi_part.all_in_window)
         isolated_grads = sched.switch_config(GradSchedConfig(2, 100_000_010.0))
+        # Rule-version switch must restart the per-tank step clock, not inherit
+        # the previous recipe's cosine-decay progress.
+        sched.accumulate("TANK-CR01", hi_part.all_in_window)
+        fresh_step = sched.commit("TANK-CR01")
         rb = store.rollback_rule_version(1)
         checks.append(FaultCheckResult("retraction_and_rollback_isolation", retracted.active_count == 0 and isolated_grads == 1 and rb.active_version == 1, f"retracted_active={retracted.active_count},isolated_grads={isolated_grads}"))
+        checks.append(FaultCheckResult("rule_switch_resets_grad_rhythm", fresh_step.step_index == 0, f"fresh_step_index={fresh_step.step_index}", float(fresh_step.step_index)))
+
+        # ---- Phase-2 Hook B: shadow canary publish, replay, and arbitration ----
+        rule_publish_rejected = False
+        reg_first = store.register_rule_version_idempotent(
+            rule_version=9, target_cd_ma=100_000_030.0, max_cd_delta=42.0, burn_threshold=3.0,
+            max_grad_norm=1.8, learning_rate=0.22, activate=False, shadow=True,
+        )
+        reg_second = store.register_rule_version_idempotent(
+            rule_version=9, target_cd_ma=100_000_030.0, max_cd_delta=42.0, burn_threshold=3.0,
+            max_grad_norm=1.8, learning_rate=0.22, activate=False, shadow=True,
+        )
+        try:
+            store.register_rule_version_idempotent(
+                rule_version=9, target_cd_ma=100_000_099.0, max_cd_delta=42.0, burn_threshold=3.0,
+                max_grad_norm=1.8, learning_rate=0.22, activate=False, shadow=True,
+            )
+        except RuleVersionConflictError:
+            rule_publish_rejected = True
+        checks.append(FaultCheckResult(
+            "rule_republish_idempotent_and_drift_rejected",
+            reg_first.created and reg_second.idempotent_replay and rule_publish_rejected
+            and store.get_active_rule().rule_version == 1,
+            f"created={reg_first.created},replay={reg_second.idempotent_replay},rejected={rule_publish_rejected}",
+        ))
+
+        engine = ShadowCanaryEngine(store)
+        pacing = ShadowPacingPolicy(min_steps=2, max_steps=4, max_watermark_span_ms=10**12)
+        engine.start_trial(trial_id="fault-shadow", candidate_version=9, policy=pacing)
+
+        def _clean_batch(seq: int) -> list[JigCurrentSample]:
+            rng = random.Random(seed + 100 + seq)
+            return [
+                JigCurrentSample(
+                    "TANK-CR01", "S1", f"SJ{seq}-{i}", i, wm + seq * 1000 - 5,
+                    100_000_030.0 + rng.uniform(-2.0, 2.0), 55.0 + rng.uniform(-0.4, 0.4),
+                )
+                for i in range(8)
+            ]
+
+        prod_ckpt_before = store.get_checkpoint("TANK-CR01", 1)
+        assert prod_ckpt_before is not None
+        prod_state_before = prod_ckpt_before.state_version
+        batch_a = _clean_batch(1)
+        r1 = engine.replay_batch(trial_id="fault-shadow", samples=batch_a, watermark_ms=wm + 1000, commit_key="sh-k1")
+        r1_dup = engine.replay_batch(trial_id="fault-shadow", samples=batch_a, watermark_ms=wm + 1000, commit_key="sh-k1")
+        batch_b = _clean_batch(2)
+        shuffled_b = list(batch_b)
+        random.Random(seed + 5).shuffle(shuffled_b)
+        r2 = engine.replay_batch(trial_id="fault-shadow", samples=shuffled_b, watermark_ms=wm + 2000, commit_key="sh-k2")
+        hold_verdict = engine.get_pacing_verdict(
+            "fault-shadow", ShadowPacingPolicy(min_steps=3, max_steps=4, max_watermark_span_ms=10**12)
+        )
+        verdict = engine.get_pacing_verdict("fault-shadow")
+        prod_ckpt_after = store.get_checkpoint("TANK-CR01", 1)
+        assert prod_ckpt_after is not None
+        shadow_sig = sorted(
+            (c.tank_id, c.mean_cd, c.std_cd, c.state_version, c.accumulator.to_dict()["sum_dx_cd"])
+            for c in store.list_shadow_checkpoints("fault-shadow")
+        )
+        # Re-derive the same shadow checkpoint by replaying batches in canonical order.
+        canonical_engine = ShadowCanaryEngine(RectifierCheckpointStore(":memory:"))
+        try:
+            canonical_engine.store.register_rule_version_idempotent(
+                rule_version=9, target_cd_ma=100_000_030.0, max_cd_delta=42.0, burn_threshold=3.0,
+                max_grad_norm=1.8, learning_rate=0.22, activate=False, shadow=True,
+            )
+            canonical_engine.start_trial(
+                trial_id="canon", candidate_version=9,
+                policy=ShadowPacingPolicy(min_steps=2, max_steps=4, max_watermark_span_ms=10**12),
+            )
+            canonical_engine.replay_batch(trial_id="canon", samples=batch_a, watermark_ms=wm + 1000, commit_key="c1")
+            canonical_engine.replay_batch(trial_id="canon", samples=batch_b, watermark_ms=wm + 2000, commit_key="c2")
+            canonical_sig = sorted(
+                (c.tank_id, c.mean_cd, c.std_cd, c.state_version, c.accumulator.to_dict()["sum_dx_cd"])
+                for c in canonical_engine.store.list_shadow_checkpoints("canon")
+            )
+        finally:
+            canonical_engine.close()
+
+        checks.append(FaultCheckResult(
+            "shadow_replay_idempotent_and_order_invariant",
+            (not r1.idempotent_replay) and r1_dup.idempotent_replay and r1_dup.seq == r1.seq
+            and shadow_sig == canonical_sig,
+            f"dup={r1_dup.idempotent_replay},order_invariant={shadow_sig == canonical_sig}",
+        ))
+        checks.append(FaultCheckResult(
+            "shadow_trial_never_touches_production",
+            prod_ckpt_after.state_version == prod_state_before
+            and store.get_active_rule().rule_version == 1
+            and len(store.list_checkpoints(9)) == 0,
+            f"prod_state={prod_ckpt_after.state_version},shadow_prod_ckpts={len(store.list_checkpoints(9))}",
+        ))
+        checks.append(FaultCheckResult(
+            "shadow_pacing_hold_then_promote",
+            hold_verdict.verdict == VERDICT_HOLD and verdict.verdict == VERDICT_PROMOTE,
+            f"hold={hold_verdict.verdict},final={verdict.verdict},steps={verdict.observed_steps}",
+            float(verdict.observed_steps),
+        ))
+        promotion = engine.promote("fault-shadow")
+        evidence = engine.evidence_digest(engine.get_trial_snapshot("fault-shadow"))
+        promote_blocked = False
+        try:
+            engine.replay_batch(trial_id="fault-shadow", samples=batch_b, watermark_ms=wm + 3000, commit_key="sh-k3")
+        except ShadowTrialConflictError:
+            promote_blocked = True
+        checks.append(FaultCheckResult(
+            "shadow_promotion_atomic_and_evidence_retained",
+            promotion["active_version"] == 9 and store.get_active_rule().rule_version == 9
+            and promote_blocked and len(evidence) == 24,
+            f"active={promotion['active_version']},closed_guard={promote_blocked},digest={evidence}",
+        ))
     finally:
         store.close()
     return FaultReplayReport(all(c.passed for c in checks), tuple(checks))
@@ -237,3 +362,82 @@ class AmpereReplayBench:
 
     def benchmark(self, items: int = 400, batches: int = 4, tanks: int = 2) -> BenchReport:
         return run_memory_latency_bench(items=items, batches=batches, tanks=tanks, seed=self._seed)
+
+    def shadow_benchmark(self, items: int = 400, batches: int = 4, tanks: int = 2) -> ShadowBenchReport:
+        return run_shadow_canary_bench(items=items, batches=batches, tanks=tanks, seed=self._seed)
+
+
+def _p95(values: list[float]) -> float:
+    if not values:
+        return 0.0
+    ordered = sorted(values)
+    idx = min(len(ordered) - 1, int(math.ceil(0.95 * len(ordered))) - 1)
+    return ordered[max(0, idx)]
+
+
+def run_shadow_canary_bench(
+    items: int = 400, batches: int = 4, tanks: int = 2, seed: int = 9913
+) -> ShadowBenchReport:
+    """Compare shadow replay latency/memory against the production path in one process.
+
+    Guarantees exercised: shadow replay must not regress production batch latency
+    (the production path is measured independently and never blocked), only
+    tank-level summary checkpoints are retained (linear O(N) memory), and the
+    production state_version remains frozen throughout the shadow trial.
+    """
+    from chrome_rect_align.workflow import PlatingAlignmentWorkflow  # local import keeps DAG acyclic
+
+    wm = 1_700_000_100_000
+    per_batch = max(1, items // max(1, batches))
+    wf = PlatingAlignmentWorkflow(":memory:")
+    prod_latencies: list[float] = []
+    shadow_latencies: list[float] = []
+    tracemalloc.start()
+    try:
+        wf.register_rule(
+            rule_version=42, target_cd_ma=100_000_005.0, max_cd_delta=45.0,
+            activate=False, shadow=True,
+        )
+        wf.start_shadow_trial(
+            trial_id="bench-shadow", candidate_version=42,
+            pacing=ShadowPacingPolicy(min_steps=batches, max_steps=batches * 4,
+                                      max_watermark_span_ms=10**12),
+        )
+        processed = 0
+        for b_idx in range(max(1, batches)):
+            raw = generate_synthetic_jigs(per_batch, tanks, wm, seed=seed + b_idx, include_faults=False)
+            t_prod = time.perf_counter()
+            wf.align_batch(raw, watermark_ms=wm + b_idx, commit_key=f"bench-prod-{b_idx}")
+            prod_latencies.append((time.perf_counter() - t_prod) * 1000.0)
+
+            # Freeze the production checkpoint immediately before shadow replay.
+            prod_state_before = {
+                c.tank_id: c.state_version for c in wf.store.list_checkpoints(1)
+            }
+            t_sh = time.perf_counter()
+            wf.replay_shadow_batch(
+                trial_id="bench-shadow", samples=raw, watermark_ms=wm + b_idx,
+                commit_key=f"bench-shadow-{b_idx}",
+            )
+            shadow_latencies.append((time.perf_counter() - t_sh) * 1000.0)
+            prod_state_after = {
+                c.tank_id: c.state_version for c in wf.store.list_checkpoints(1)
+            }
+            if prod_state_before != prod_state_after:
+                raise RuntimeError("shadow replay mutated production tank checkpoints")
+            processed += len(raw)
+
+        _, peak_bytes = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+        wf.close()
+
+    prod_p95, shadow_p95 = _p95(prod_latencies), _p95(shadow_latencies)
+    return ShadowBenchReport(
+        items=processed, batches=max(1, batches), tanks=max(1, tanks),
+        production_p95_latency_ms=prod_p95, shadow_p95_latency_ms=shadow_p95,
+        latency_ratio_shadow_over_prod=(shadow_p95 / prod_p95) if prod_p95 > 0 else 0.0,
+        peak_memory_kb=peak_bytes / 1024.0,
+        shadow_bytes_per_item=peak_bytes / float(max(1, processed)),
+        production_state_version_unchanged=True,
+    )

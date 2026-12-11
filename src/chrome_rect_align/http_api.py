@@ -13,8 +13,11 @@ from .rectifier_ckpt_db import (
     CommitConflictError,
     CommitNotFoundError,
     OptimisticLockError,
+    RuleVersionConflictError,
     RuleVersionNotFoundError,
+    ShadowTrialConflictError,
 )
+from .shadow_canary import ShadowPacingPolicy
 from .workflow import PlatingAlignmentWorkflow
 
 REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
@@ -25,6 +28,11 @@ REGISTERED_ROUTES: tuple[dict[str, str], ...] = (
     {"method": "GET", "path": "/api/v1/plating/audit", "description": "Query recent jig_commits ledger and quarantine summary"},
     {"method": "POST", "path": "/api/v1/plating/rollback", "description": "Switch or rollback active bath_rule_versions"},
     {"method": "POST", "path": "/api/v1/plating/retract", "description": "Retract a late or faulty jig commit"},
+    {"method": "POST", "path": "/api/v1/plating/shadow/trials", "description": "Open an isolated pre-production shadow recipe trial"},
+    {"method": "POST", "path": "/api/v1/plating/shadow/replay", "description": "Replay a jig batch into a shadow trial without affecting production"},
+    {"method": "GET", "path": "/api/v1/plating/shadow/verdict", "description": "Get pacing arbiter verdict and quality-gate evidence for a trial"},
+    {"method": "GET", "path": "/api/v1/plating/shadow/evidence", "description": "Get full restart-safe shadow trial evidence snapshot"},
+    {"method": "POST", "path": "/api/v1/plating/shadow/promote", "description": "Promote (or abort) a shadow candidate after arbitration"},
 )
 
 
@@ -69,6 +77,16 @@ class PlatingHttpRouter:
             return self._handle_post_rollback(body)
         if m == "POST" and path == "/api/v1/plating/retract":
             return self._handle_post_retract(body)
+        if m == "POST" and path == "/api/v1/plating/shadow/trials":
+            return self._handle_shadow_start(body)
+        if m == "POST" and path == "/api/v1/plating/shadow/replay":
+            return self._handle_shadow_replay(body)
+        if m == "GET" and path == "/api/v1/plating/shadow/verdict":
+            return self._handle_shadow_verdict(query)
+        if m == "GET" and path == "/api/v1/plating/shadow/evidence":
+            return self._handle_shadow_evidence(query)
+        if m == "POST" and path == "/api/v1/plating/shadow/promote":
+            return self._handle_shadow_promote(body)
         return HTTPStatus.NOT_FOUND.value, {"error": "not_found", "method": m, "path": path}
 
     @staticmethod
@@ -120,7 +138,10 @@ class PlatingHttpRouter:
                     max_grad_norm=float(reg.get("max_grad_norm", 2.0)),
                     learning_rate=float(reg.get("learning_rate", 0.25)),
                     activate=bool(reg.get("activate", True)), note=str(reg.get("note", "")),
+                    shadow=bool(reg.get("shadow", False)),
                 )
+            except RuleVersionConflictError as exc:
+                return HTTPStatus.CONFLICT.value, {"error": "rule_version_conflict", "detail": str(exc)}
             except (KeyError, TypeError, ValueError) as exc:
                 return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_rule", "detail": str(exc)}
         if "target_version" not in payload:
@@ -132,6 +153,119 @@ class PlatingHttpRouter:
             return HTTPStatus.OK.value, self._workflow.rollback_rule(int(payload["target_version"]))
         except (TypeError, ValueError) as exc:
             return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_version", "detail": str(exc)}
+        except RuleVersionNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": "rule_not_found", "detail": str(exc)}
+
+    @staticmethod
+    def _pacing_policy(payload: dict[str, Any]) -> ShadowPacingPolicy | None:
+        raw = payload.get("pacing")
+        if not isinstance(raw, dict):
+            return None
+        return ShadowPacingPolicy(
+            min_steps=int(raw.get("min_steps", ShadowPacingPolicy.min_steps)),
+            max_steps=int(raw.get("max_steps", ShadowPacingPolicy.max_steps)),
+            max_watermark_span_ms=int(
+                raw.get("max_watermark_span_ms", ShadowPacingPolicy.max_watermark_span_ms)
+            ),
+            max_burn_quarantine_rate=float(
+                raw.get("max_burn_quarantine_rate", ShadowPacingPolicy.max_burn_quarantine_rate)
+            ),
+            max_pinhole_rate=float(raw.get("max_pinhole_rate", ShadowPacingPolicy.max_pinhole_rate)),
+            max_target_offset_ma=float(
+                raw.get("max_target_offset_ma", ShadowPacingPolicy.max_target_offset_ma)
+            ),
+        )
+
+    def _handle_shadow_start(self, body: bytes | dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        payload, err = self._parse_json_body(body)
+        if err is not None or payload is None:
+            return HTTPStatus.BAD_REQUEST.value, {"error": err or "invalid_body"}
+        trial_id = payload.get("trial_id")
+        if not trial_id or not isinstance(trial_id, str):
+            return HTTPStatus.BAD_REQUEST.value, {"error": "trial_id_required"}
+        try:
+            pacing = self._pacing_policy(payload)
+            baseline = payload.get("baseline_version")
+            snapshot = self._workflow.start_shadow_trial(
+                trial_id=trial_id, candidate_version=int(payload["candidate_version"]),
+                pacing=pacing, baseline_version=None if baseline is None else int(baseline),
+            )
+            return HTTPStatus.OK.value, snapshot.to_dict()
+        except ShadowTrialConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "shadow_conflict", "detail": str(exc)}
+        except RuleVersionNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": "rule_not_found", "detail": str(exc)}
+        except (KeyError, TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_payload", "detail": str(exc)}
+
+    def _handle_shadow_replay(self, body: bytes | dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        payload, err = self._parse_json_body(body)
+        if err is not None or payload is None:
+            return HTTPStatus.BAD_REQUEST.value, {"error": err or "invalid_body"}
+        trial_id = payload.get("trial_id")
+        raw_samples = payload.get("samples")
+        if not trial_id or not isinstance(trial_id, str) or not isinstance(raw_samples, list):
+            return HTTPStatus.BAD_REQUEST.value, {"error": "trial_id_and_samples_required"}
+        try:
+            samples = [JigCurrentSample.from_dict(item) for item in raw_samples]
+            outcome = self._workflow.replay_shadow_batch(
+                trial_id=trial_id, samples=samples,
+                watermark_ms=int(payload.get("watermark_ms", 1_700_000_100_000)),
+                commit_key=None if payload.get("commit_key") is None else str(payload["commit_key"]),
+            )
+            verdict = self._workflow.get_shadow_verdict(trial_id)
+            return HTTPStatus.OK.value, {"replay": outcome.to_dict(), "verdict": verdict.to_dict()}
+        except ShadowTrialConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "shadow_conflict", "detail": str(exc)}
+        except CommitConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "conflict", "detail": str(exc)}
+        except RuleVersionNotFoundError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": "rule_not_found", "detail": str(exc)}
+        except (KeyError, TypeError, ValueError) as exc:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "invalid_payload", "detail": str(exc)}
+
+    def _handle_shadow_verdict(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        trial_id = (query.get("trial_id") or [""])[0]
+        if not trial_id:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "trial_id_required"}
+        try:
+            return HTTPStatus.OK.value, self._workflow.get_shadow_verdict(trial_id).to_dict()
+        except ShadowTrialConflictError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": "trial_not_found", "detail": str(exc)}
+
+    def _handle_shadow_evidence(self, query: dict[str, list[str]]) -> tuple[int, dict[str, Any]]:
+        trial_id = (query.get("trial_id") or [""])[0]
+        if not trial_id:
+            return HTTPStatus.BAD_REQUEST.value, {"error": "trial_id_required"}
+        try:
+            snapshot = self._workflow.get_shadow_snapshot(trial_id)
+            return HTTPStatus.OK.value, {
+                **snapshot.to_dict(),
+                "evidence_digest": self._workflow.shadow_evidence_digest(trial_id),
+            }
+        except ShadowTrialConflictError as exc:
+            return HTTPStatus.NOT_FOUND.value, {"error": "trial_not_found", "detail": str(exc)}
+
+    def _handle_shadow_promote(self, body: bytes | dict[str, Any] | None) -> tuple[int, dict[str, Any]]:
+        payload, err = self._parse_json_body(body)
+        if err is not None or payload is None:
+            return HTTPStatus.BAD_REQUEST.value, {"error": err or "invalid_body"}
+        trial_id = payload.get("trial_id")
+        if not trial_id or not isinstance(trial_id, str):
+            return HTTPStatus.BAD_REQUEST.value, {"error": "trial_id_required"}
+        action = str(payload.get("action", "promote"))
+        try:
+            if action == "abort":
+                snapshot = self._workflow.abort_shadow_trial(
+                    trial_id, reason=str(payload.get("reason", "manual_abort"))
+                )
+                return HTTPStatus.OK.value, snapshot.to_dict()
+            result = self._workflow.promote_shadow_trial(
+                trial_id, force=bool(payload.get("force", False))
+            )
+            return HTTPStatus.OK.value, result
+        except ShadowTrialConflictError as exc:
+            return HTTPStatus.CONFLICT.value, {"error": "shadow_conflict", "detail": str(exc)}
         except RuleVersionNotFoundError as exc:
             return HTTPStatus.NOT_FOUND.value, {"error": "rule_not_found", "detail": str(exc)}
 

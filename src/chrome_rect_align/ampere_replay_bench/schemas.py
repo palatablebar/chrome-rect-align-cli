@@ -95,3 +95,31 @@ class BenchReport:
             "peak_memory_kb": round(self.peak_memory_kb, 2),
             "bytes_per_item": round(self.bytes_per_item, 2),
         }
+
+
+@dataclass(frozen=True)
+class ShadowBenchReport:
+    """Latency/memory comparison between the production path and shadow replay."""
+
+    items: int
+    batches: int
+    tanks: int
+    production_p95_latency_ms: float
+    shadow_p95_latency_ms: float
+    latency_ratio_shadow_over_prod: float
+    peak_memory_kb: float
+    shadow_bytes_per_item: float
+    production_state_version_unchanged: bool
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "items": self.items,
+            "batches": self.batches,
+            "tanks": self.tanks,
+            "production_p95_latency_ms": round(self.production_p95_latency_ms, 3),
+            "shadow_p95_latency_ms": round(self.shadow_p95_latency_ms, 3),
+            "latency_ratio_shadow_over_prod": round(self.latency_ratio_shadow_over_prod, 3),
+            "peak_memory_kb": round(self.peak_memory_kb, 2),
+            "shadow_bytes_per_item": round(self.shadow_bytes_per_item, 2),
+            "production_state_version_unchanged": self.production_state_version_unchanged,
+        }

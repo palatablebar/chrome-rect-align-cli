@@ -8,7 +8,7 @@ import os
 import sys
 from collections.abc import Sequence
 
-from .ampere_replay_bench import run_fault_replay, run_memory_latency_bench
+from .ampere_replay_bench import run_fault_replay, run_memory_latency_bench, run_shadow_canary_bench
 from .http_api import create_http_server
 from .workflow import PlatingAlignmentWorkflow
 
@@ -37,6 +37,15 @@ def build_parser() -> argparse.ArgumentParser:
     bench_cmd.add_argument("--batches", type=int, default=4, help="Number of streaming batches")
     bench_cmd.add_argument("--tanks", type=int, default=2, help="Number of plating tanks")
     bench_cmd.add_argument("--seed", type=int, default=9913, help="Deterministic RNG seed")
+
+    shadow_bench_cmd = sub.add_parser(
+        "shadow-bench",
+        help="Compare shadow replay vs production P95 latency and bounded memory",
+    )
+    shadow_bench_cmd.add_argument("--items", type=int, default=400, help="Total jig samples")
+    shadow_bench_cmd.add_argument("--batches", type=int, default=4, help="Number of streaming batches")
+    shadow_bench_cmd.add_argument("--tanks", type=int, default=2, help="Number of plating tanks")
+    shadow_bench_cmd.add_argument("--seed", type=int, default=9913, help="Deterministic RNG seed")
 
     replay_cmd = sub.add_parser(
         "fault-replay",
@@ -76,6 +85,15 @@ def run_cli(argv: Sequence[str] | None = None) -> tuple[int, str]:
 
     if args.command == "bench":
         report = run_memory_latency_bench(
+            items=args.items,
+            batches=args.batches,
+            tanks=args.tanks,
+            seed=args.seed,
+        )
+        return 0, json.dumps(report.to_dict(), ensure_ascii=False, indent=2)
+
+    if args.command == "shadow-bench":
+        report = run_shadow_canary_bench(
             items=args.items,
             batches=args.batches,
             tanks=args.tanks,

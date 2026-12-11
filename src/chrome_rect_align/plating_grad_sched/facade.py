@@ -129,9 +129,16 @@ class PlatingGradScheduler:
         return self._config
 
     def switch_config(self, new_config: GradSchedConfig) -> int:
+        """Isolate buffers on rule change and reset every per-tank step clock.
+
+        The cosine LR rhythm is bound to a rule version: switching to a new
+        recipe or rolling back to a historical one must restart step indices
+        from zero rather than inherit the previous recipe's decay progress.
+        """
         isolated = len(self._accumulators) if new_config.rule_version != self._config.rule_version else 0
-        if isolated:
+        if new_config.rule_version != self._config.rule_version:
             self._accumulators.clear()
+            self._steps.clear()
         self._config = new_config
         return isolated
 

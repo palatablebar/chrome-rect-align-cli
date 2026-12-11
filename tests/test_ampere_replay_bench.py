@@ -9,6 +9,7 @@ from chrome_rect_align.ampere_replay_bench import (
     generate_synthetic_jigs,
     run_fault_replay,
     run_memory_latency_bench,
+    run_shadow_canary_bench,
     verify_five_mode_parity,
 )
 
@@ -31,10 +32,10 @@ class TestAmpereReplayBench(unittest.TestCase):
         self.assertLess(report.max_delta, 1e-12)
         self.assertEqual(len(report.snapshots), 5)
 
-    def test_fault_replay_passes_all_seven_scenarios(self) -> None:
+    def test_fault_replay_passes_all_scenarios(self) -> None:
         report = run_fault_replay(seed=9913)
         self.assertTrue(report.all_passed)
-        self.assertEqual(len(report.checks), 7)
+        self.assertEqual(len(report.checks), 13)
         for check in report.checks:
             self.assertTrue(check.passed, f"Check failed: {check.name} ({check.detail})")
 
@@ -58,6 +59,19 @@ class TestAmpereReplayBench(unittest.TestCase):
         self.assertTrue(facade.verify_parity(samples, watermark_ms=wm).passed)
         self.assertTrue(facade.replay_faults().all_passed)
         self.assertEqual(facade.benchmark(items=40, batches=2, tanks=1).items, 40)
+
+    def test_shadow_canary_bench_keeps_latency_memory_and_isolation_budget(self) -> None:
+        report = run_shadow_canary_bench(items=120, batches=4, tanks=2, seed=9913)
+        self.assertEqual(report.items, 120)
+        self.assertTrue(report.production_state_version_unchanged)
+        self.assertGreater(report.production_p95_latency_ms, 0.0)
+        self.assertGreater(report.shadow_p95_latency_ms, 0.0)
+        # Shadow replay runs the same numeric pipeline; its latency must stay in
+        # the same order as the production path (allow generous CI headroom).
+        self.assertLess(report.latency_ratio_shadow_over_prod, 3.0)
+        # Only fixed-size tank summaries are retained, not the raw sample matrix.
+        self.assertLess(report.peak_memory_kb, 512.0)
+        self.assertGreater(report.shadow_bytes_per_item, 0.0)
 
 
 if __name__ == "__main__":

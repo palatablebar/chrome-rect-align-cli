@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import sqlite3
 import tempfile
 import unittest
 from pathlib import Path
@@ -14,6 +15,7 @@ from chrome_rect_align.rectifier_ckpt_db import (
     CommitNotFoundError,
     OptimisticLockError,
     RectifierCheckpointStore,
+    RuleVersionConflictError,
     RuleVersionNotFoundError,
 )
 from chrome_rect_align.tank_cell_reducer import reduce_shard, summarize_accumulator
@@ -125,6 +127,52 @@ class TestRectifierCkptDb(unittest.TestCase):
                 store.rollback_rule_version(999)
         finally:
             store.close()
+
+    def test_legacy_schema_migrates_and_backfills_content_digest(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            db_path = Path(tmp) / "legacy.db"
+            conn = sqlite3.connect(db_path)
+            conn.executescript(
+                """
+                CREATE TABLE bath_rule_versions (
+                    rule_version INTEGER PRIMARY KEY, target_cd_ma REAL NOT NULL,
+                    max_cd_delta REAL NOT NULL, burn_threshold REAL NOT NULL,
+                    max_grad_norm REAL NOT NULL, learning_rate REAL NOT NULL,
+                    status TEXT NOT NULL, created_at_ms INTEGER NOT NULL, note TEXT NOT NULL);
+                CREATE TABLE jig_commits (
+                    commit_key TEXT PRIMARY KEY, tank_id TEXT NOT NULL, rule_version INTEGER NOT NULL,
+                    watermark_ms INTEGER NOT NULL, sample_count INTEGER NOT NULL, active_count INTEGER NOT NULL,
+                    payload_digest TEXT NOT NULL, status TEXT NOT NULL, retracted INTEGER NOT NULL DEFAULT 0,
+                    delta_accum_json TEXT NOT NULL, committed_at_ms INTEGER NOT NULL);
+                CREATE TABLE tank_checkpoints (
+                    tank_id TEXT NOT NULL, rule_version INTEGER NOT NULL, state_version INTEGER NOT NULL,
+                    watermark_ms INTEGER NOT NULL, active_count INTEGER NOT NULL, masked_count INTEGER NOT NULL,
+                    mean_cd TEXT NOT NULL, std_cd TEXT NOT NULL, grad_norm TEXT NOT NULL,
+                    burn_quarantined INTEGER NOT NULL, accum_json TEXT NOT NULL, updated_at_ms INTEGER NOT NULL,
+                    PRIMARY KEY (tank_id, rule_version));
+                INSERT INTO bath_rule_versions VALUES
+                    (1, 100000000.0, 50.0, 3.2, 2.0, 0.25, 'ACTIVE', 1, 'legacy');
+                """
+            )
+            conn.commit()
+            conn.close()
+
+            store = RectifierCheckpointStore(db_path)
+            try:
+                rule = store.get_active_rule()
+                self.assertEqual(rule.rule_version, 1)
+                self.assertTrue(rule.content_digest)
+                # Identical re-publication remains idempotent after migration.
+                outcome = store.register_rule_version_idempotent(
+                    rule_version=1, target_cd_ma=100_000_000.0, activate=True,
+                )
+                self.assertTrue(outcome.idempotent_replay)
+                with self.assertRaises(RuleVersionConflictError):
+                    store.register_rule_version_idempotent(
+                        rule_version=1, target_cd_ma=999.0, activate=True,
+                    )
+            finally:
+                store.close()
 
 
 if __name__ == "__main__":

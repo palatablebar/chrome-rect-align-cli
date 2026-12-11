@@ -22,13 +22,15 @@ anode_jig_loader
             ├──► plating_grad_sched
             └──► rectifier_ckpt_db ◄── plating_grad_sched, burn_edge_arbiter
 
-ampere_replay_bench ──► 上述 6 个业务子包公开门面（schemas / facade）
-workflow.py ──► 7 个子包公开门面
-http_api.py ──► workflow.py, anode_jig_loader.schemas
+shadow_canary ──► anode_jig_loader, bath_ampere_norm, tank_cell_reducer,
+                  plating_grad_sched, burn_edge_arbiter, rectifier_ckpt_db
+ampere_replay_bench ──► 上述 7 个业务子包 + shadow_canary 公开门面（schemas / facade）
+workflow.py ──► 8 个子包公开门面
+http_api.py ──► workflow.py, anode_jig_loader.schemas, shadow_canary.schemas
 cli.py ──► workflow.py, http_api.py, ampere_replay_bench
 ```
 
-所有跨模块依赖仅通过子包公开门面（`__init__.py`、`schemas.py`、`facade.py`）进行，零循环依赖，零共享杂物模块。
+所有跨模块依赖仅通过子包公开门面（`__init__.py`、`schemas.py`、`facade.py`）进行，零循环依赖，零共享杂物模块。`shadow_canary` 只依赖既有 6 个数值/持久化子包的公开门面，不被任何产线数值模块反向依赖，因此影子链路与产线链路在进程内天然解耦。
 
 ## 3. 核心数值与状态机设计
 
@@ -61,8 +63,19 @@ cli.py ──► workflow.py, http_api.py, ampere_replay_bench
 
 流水线按批流式消费并只持久化固定大小的槽级摘要检查点与有限窗口审计记录，不保留全量历史样本矩阵，保证 `tracemalloc` 峰值内存随单批规模呈线性 `O(N)` 增长。
 
+### 3.6 影子试行引擎与节奏仲裁（`shadow_canary`）
+
+针对三价铬漂移切入新配方的上线前评估，`shadow_canary` 在同一进程内构建一条与产线完全独立的候选配方流水线：
+
+- **隔离实例**：每个试行持有独立的 `AnodeJigLoader / BathAmpereNormalizer / TankCellReducer / PlatingGradScheduler / BurnEdgeArbiter`，候选配方以 `SHADOW` 状态存在，不触发产线 `_propagate_rule`，产线整流电流、`tank_checkpoints` 与梯度时钟均不受影响。
+- **独立持久化**：`shadow_trials`（试行生命周期与节奏窗口）、`shadow_batches`（以 `(trial_id, commit_key)` 为幂等键的批次账本）、`shadow_checkpoints`（影子槽级检查点）三表与产线表物理隔离，重启后由库内账本重建引擎状态，重复回放稳定命中幂等分支，乱序回放因归约交换律收敛到同一检查点。
+- **节奏仲裁器**：综合最小/最大观察步数、水位跨度窗口与烧焦率、针孔率、目标偏移三类质量门，输出 `HOLD / PROMOTE / ABORT / CLOSED`。未达最小步数禁止晋升以防欠镀烧边；窗口耗尽仍证据不足则强制 `ABORT` 以防耽误换液；晋升在单事务内完成 `SHADOW -> ACTIVE` 原子切换。
+- **节律重置**：晋升或回滚引发版本号变化时，产线 `PlatingGradScheduler.switch_config` 同步清空累积器与步号字典，余弦衰减从 `step_index=0` 重新开始，杜绝沿用旧配方调参进度。
+- **凭据留存**：`evidence_digest` 对试行账本与检查点规范化求 SHA-256 指纹，配合 `shadow/evidence` 端点提供重启后可对账的完整证据链。
+- **有界开销**：影子链路复用同一套 24 位定点归约且只保留槽级摘要，`shadow-bench` 实测影子与产线 P95 时延同量级、峰值内存随单批线性增长。
+
 ## 4. 二期演进预留挂钩
 
 1. **动态微批面积加权装箱（Hook A）**：`JigCurrentSample` 与 `TankCellAccumulator` 已预留 `cathode_area_dm2` 与 `weighted_amp_dec` 字段，二期可在 `anode_jig_loader` 与 `tank_cell_reducer` 中接入按工件受镀面积动态装箱与面积加权分片归约。
-2. **双版本影子验证与灰度回滚（Hook B）**：`tank_checkpoints` 采用 `(tank_id, rule_version)` 复合主键，`bath_rule_versions.status` 支持扩展 `SHADOW` 状态，二期可在不中断主控版本的情况下并行回放候选配方并对比烧焦隔离率。
+2. **双版本影子验证与灰度回滚（Hook B，已落地）**：`bath_rule_versions.status` 扩展 `SHADOW` 状态并新增 `content_digest` 幂等列，`shadow_canary` 子包配合 `shadow_trials / shadow_batches / shadow_checkpoints` 三表，实现候选配方并行回放、节奏仲裁、原子晋升与无感回滚隔离；`ACTIVE` 单版本约束保持不变。
 3. **离群分片自适应降权快照（Hook C）**：`BurnArbiterDecision` 输出每个挂具的稳定风险权重与隔离标签，二期可对接增量对账快照表，对持续漂移的阳极分片自动下调控制权重。
